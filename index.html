@@ -768,8 +768,8 @@
     <section class="game-shell" id="game" aria-label="Football match">
       <div class="arena">
         <canvas id="stadium-art" width="1200" height="680" aria-hidden="true"></canvas>
-        <canvas id="pitch" width="1200" height="680" tabindex="0" aria-label="Meridian Park pitch. Use WASD or arrow keys to move.">A browser with Canvas support is required.</canvas>
         <canvas id="players-3d" width="1200" height="680" aria-hidden="true" hidden></canvas>
+        <canvas id="pitch" width="1200" height="680" tabindex="0" aria-label="Meridian Park pitch. Use WASD or arrow keys to move.">A browser with Canvas support is required.</canvas>
         <div class="scorebug" role="group" aria-label="Match score">
           <span class="clock" id="clock" aria-label="Match time">00:00</span>
           <span class="score-team home"><abbr title="Northbridge FC">NBR</abbr><b id="home-score">0</b></span>
@@ -936,6 +936,7 @@
   let dirty = true;
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const camera = { x: WIDTH / 2, y: HEIGHT / 2, zoom: 1, follow: !reducedMotion };
+  const stadiumView = { x: MID_X, y: MID_Y - 1, z: 7.3, distance: 1, angle: -.037, time: 0 };
   const input = {
     keys: new Set(), shift: false, x: 0, y: 0, pointer: null,
     actions: [], charge: null, chargeTime: 0, sprintPointers: new Set()
@@ -982,6 +983,7 @@
     camera.x = WIDTH / 2;
     camera.y = HEIGHT / 2;
     camera.zoom = 1;
+    Object.assign(stadiumView, { x: MID_X, y: MID_Y - 1, z: 7.3, distance: 1, angle: -.037, time: 0 });
     arrangeKickoff(human);
     setNotice("");
     clearInput();
@@ -1998,7 +2000,7 @@
   }
 
   // The broadcast surface and the kit preview share the same articulated meshes.
-  const MODEL_SCALE = 1.58;
+  const MODEL_SCALE = 1.39;
   const MOTION_LENGTH = { pass: .34, shot: .55, tackle: .44, save: .69, throw: .61 };
   const BALL_RADIUS = .265;
   const TAU = Math.PI * 2;
@@ -2071,6 +2073,665 @@
     };
   }
 
+  // World coordinates are in meters, with +x in the home side's starting attack direction.
+  const FLOODLIGHTS = [
+    { source: [16, -15.7, 25.6], aim: [53, 39, 0] },
+    { source: [89, 94.5, 28.8], aim: [49, 23, 0] }
+  ];
+  const COVERAGE_LIGHTS = [
+    FLOODLIGHTS[0].source, [41,-15.7,25.6], [66,-15.7,25.6], [91,-15.7,25.6],
+    [14,94.5,28.8], [39,94.5,28.8], [64,94.5,28.8], FLOODLIGHTS[1].source
+  ];
+  const SHADOW_SIZE = 1536;
+
+  function viewMatrix(eye, target, fov, aspect, near, far) {
+    const forward = unit3(subtract3(target, eye));
+    const right = unit3(cross3([0, 0, 1], forward));
+    const up = cross3(forward, right);
+    const y = 1 / Math.tan(fov * Math.PI / 360);
+    const x = y / aspect;
+    const z = (far + near) / (far - near);
+    return new Float32Array([
+      right[0] * x, up[0] * y, forward[0] * z, forward[0],
+      right[1] * x, up[1] * y, forward[1] * z, forward[1],
+      right[2] * x, up[2] * y, forward[2] * z, forward[2],
+      -dot3(right,eye) * x, -dot3(up,eye) * y,
+      -dot3(forward,eye) * z - 2 * near * far / (far - near), -dot3(forward,eye)
+    ]);
+  }
+
+  function worldPoint(matrix, x, y, z = 0) {
+    const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+    return {
+      x: WIDTH * (.5 + (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / (2 * w)),
+      y: HEIGHT * (.5 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / (2 * w)),
+      w
+    };
+  }
+
+  function meshBuilder() {
+    const data = [];
+    function vertex(p, normal, color, material) {
+      data.push(p[0],p[1],p[2],normal[0],normal[1],normal[2],color[0],color[1],color[2],material);
+    }
+    function triangle(a, b, c, paint, material = 0, normal = unit3(cross3(subtract3(b,a),subtract3(c,a)))) {
+      const color = rgb(paint);
+      vertex(a, normal, color, material);
+      vertex(b, normal, color, material);
+      vertex(c, normal, color, material);
+    }
+    function quad(a, b, c, d, paint, material = 0, normal = unit3(cross3(subtract3(b,a),subtract3(c,a)))) {
+      triangle(a, b, c, paint, material, normal);
+      triangle(a, c, d, paint, material, normal);
+    }
+    function beam(a, b, radius, color, sides = 6) {
+      const axis = unit3(subtract3(b, a));
+      const across = unit3(cross3(Math.abs(axis[2]) > .87 ? [1,0,0] : [0,0,1], axis));
+      const up = cross3(axis, across);
+      for (let i = 0; i < sides; i++) {
+        const angle = i / sides * TAU;
+        const next = (i + 1) / sides * TAU;
+        const shift = (p, theta) => p.map((v, j) => v + radius * (across[j] * Math.cos(theta) + up[j] * Math.sin(theta)));
+        quad(shift(a,angle),shift(a,next),shift(b,next),shift(b,angle),color);
+      }
+    }
+    return { data, triangle, quad, beam };
+  }
+
+  function makeBowlPath() {
+    const corners = [];
+    const radius = 8.8;
+    for (const [sx, sy, start] of [[-1,-1,Math.PI],[1,-1,Math.PI*1.5],[1,1,0],[-1,1,Math.PI*.5]]) {
+      for (let i = 0; i <= 8; i++) {
+        const angle = start + i * Math.PI / 16;
+        const nx = Math.cos(angle);
+        const ny = Math.sin(angle);
+        corners.push([MID_X + sx * (MID_X + 8.8 - radius) + nx * radius,
+          MID_Y + sy * (MID_Y + 9.4 - radius) + ny * radius, nx, ny]);
+      }
+    }
+    const sections = [];
+    for (let i = 0; i < corners.length; i++) {
+      const first = corners[i], last = corners[(i + 1) % corners.length];
+      const divisions = Math.ceil(Math.hypot(last[0] - first[0], last[1] - first[1]) / 9);
+      for (let j = 0; j < divisions; j++) {
+        sections.push([first.map((v,k) => mix(v,last[k],j/divisions)), first.map((v,k) => mix(v,last[k],(j+1)/divisions))]);
+      }
+    }
+    return sections;
+  }
+
+  const bowlPoint = (section, offset, height) => [section[0] + section[2] * offset, section[1] + section[3] * offset, height];
+
+  function addFieldMarkings(mesh) {
+    const white = "#e7ead8";
+    function stroke(points, width = .165) {
+      const z = .012;
+      for (let i = 1; i < points.length; i++) {
+        const [x, y] = points[i - 1], [qx, qy] = points[i];
+        const length = Math.hypot(qx - x, qy - y);
+        const ox = -(qy - y) / length * width * .5;
+        const oy = (qx - x) / length * width * .5;
+        mesh.quad([x-ox,y-oy,z],[qx-ox,qy-oy,z],[qx+ox,qy+oy,z],[x+ox,y+oy,z],white,2,[0,0,1]);
+      }
+    }
+    function arc(x, y, r, start, end, width = .165) {
+      const steps = Math.max(8, Math.ceil((end-start) * r * 1.45));
+      stroke(Array.from({length:steps+1}, (_, i) => {
+        const angle = mix(start,end,i/steps);
+        return [x + Math.cos(angle)*r, y + Math.sin(angle)*r];
+      }),width);
+    }
+    stroke([[0,0],[FIELD,0],[FIELD,DEPTH],[0,DEPTH],[0,0]]);
+    stroke([[MID_X,0],[MID_X,DEPTH]]);
+    arc(MID_X,MID_Y,9.15,0,TAU);
+    for (const [edge, dir] of [[0,1],[FIELD,-1]]) {
+      for (const [depth, half] of [[16.5,20.16],[5.5,9.16]]) {
+        stroke([[edge,MID_Y-half],[edge+dir*depth,MID_Y-half],[edge+dir*depth,MID_Y+half],[edge,MID_Y+half]]);
+      }
+      const angle = Math.acos(5.5 / 9.15);
+      const center = dir === 1 ? 0 : Math.PI;
+      arc(edge + dir * 11, MID_Y, 9.15, center-angle, center+angle);
+    }
+    for (const [x, y, angle] of [[0,0,0],[FIELD,0,Math.PI*.5],[FIELD,DEPTH,Math.PI],[0,DEPTH,Math.PI*1.5]]) {
+      arc(x,y,1,angle,angle+Math.PI*.5);
+    }
+    for (const x of [11, MID_X, FIELD-11]) {
+      arc(x,MID_Y,.117,0,TAU,.235);
+    }
+  }
+
+  function addGoal(frame, net, goal, outward) {
+    const paint = "#edf1ef";
+    const back = goal + outward * 2.77;
+    const y0 = MID_Y - GOAL_HALF, y1 = MID_Y + GOAL_HALF;
+    const top = 2.44, rearHeight = 1.79;
+    for (const y of [y0,y1]) {
+      frame.beam([goal,y,.02],[goal,y,top],.087,paint,9);
+      frame.beam([goal,y,.055],[back,y,.055],.053,"#8e9eaa");
+      frame.beam([back,y,.03],[back,y,rearHeight],.048,"#95a5b1");
+    }
+    frame.beam([goal,y0,top],[goal,y1,top],.087,paint,9);
+    frame.beam([back,y0,.055],[back,y1,.055],.044,"#9aaab3");
+    const thread = (a,b) => net.push(a,b);
+    const across = 27, down = 10, deep = 9;
+    for (let i = 0; i <= across; i++) {
+      const y = mix(y0,y1,i/across);
+      thread([back,y,.05],[back,y,rearHeight]);
+      thread([goal,y,top],[back,y,rearHeight]);
+    }
+    for (let i = 0; i <= down; i++) {
+      const height = i / down;
+      const z = mix(.045,rearHeight,height);
+      thread([back,y0,z],[back,y1,z]);
+      for (const y of [y0,y1]) thread([goal,y,top*height],[back,y,z]);
+    }
+    for (let i = 1; i <= deep; i++) {
+      const d = i / deep;
+      const x = mix(goal, back, d), z = mix(top,rearHeight,d);
+      thread([x,y0,z],[x,y1,z]);
+      for (const y of [y0,y1]) thread([x,y,.05],[x,y,z]);
+    }
+  }
+
+  function makeStadiumGeometry() {
+    const structure = meshBuilder();
+    const objects = meshBuilder();
+    const net = [];
+    const bowl = makeBowlPath();
+    const up = [0,0,1];
+    structure.quad([-9.5,-10.2,0],[FIELD+9.5,-10.2,0],[FIELD+9.5,DEPTH+10.2,0],[-9.5,DEPTH+10.2,0],"#345b36",1,up);
+    addFieldMarkings(structure);
+    addGoal(objects,net,0,-1);
+    addGoal(objects,net,FIELD,1);
+    for (const [x,y,dir] of [[0,0,1],[FIELD,0,-1],[FIELD,DEPTH,-1],[0,DEPTH,1]]) {
+      objects.beam([x,y,.015],[x,y,1.52],.030,"#ebf1dc");
+      objects.quad([x,y,1.52],[x+dir*.81,y+.12,1.40],[x+dir*.77,y+.12,1.10],[x,y,1.19],"#d8f763",7);
+    }
+
+    let seed = 2737;
+    const randomize = () => {
+      seed = (Math.imul(seed,1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const clothes = ["#28384e","#39485b","#1d2e45","#566575","#2e55a0","#284073","#879caa","#713749","#3b4955",
+      "#26384e","#183d67","#b8c5cb","#333f54","#324d76","#74635b"];
+    const faces = ["#be9879","#9e795f","#6f5145","#9a846e","#b6a298","#7c665a"];
+    const stepColors = ["#243442","#283a4a","#263646","#2d3a49","#23303f"];
+    const windows = ["#3f5364","#576e7b","#493d30","#283849","#746653","#3f5968"];
+    const roofPanels = ["#202e40","#26354a","#233348","#2a3b4b"];
+    const boards = ["#294c64","#214653","#2e4f63","#334d4a","#31495e","#224b5a"];
+    function shade(palette) { return palette[Math.floor(randomize() * palette.length)]; }
+
+    function stands(a, b, baseOffset, baseHeight, rows, run, rise) {
+      const length = Math.hypot(a[0]-b[0],a[1]-b[1]);
+      const aisle = length > 4 ? .54 / length : 0;
+      for (let row = 0; row < rows; row++) {
+        const offset = baseOffset + row * run;
+        const height = baseHeight + row * rise;
+        const innerA = bowlPoint(a,offset,height);
+        const innerB = bowlPoint(b,offset,height);
+        structure.quad(innerA,innerB,bowlPoint(b,offset+run,height),bowlPoint(a,offset+run,height),stepColors[row%5],0,up);
+        structure.quad(bowlPoint(a,offset,height-rise),innerA,innerB,bowlPoint(b,offset,height-rise),"#1c2937");
+        if (aisle) {
+          const aisleEnd = a.map((v,k) => mix(v,b[k],aisle));
+          structure.quad(bowlPoint(a,offset,height+.012),bowlPoint(aisleEnd,offset,height+.012),
+            bowlPoint(aisleEnd,offset+run,height+.012),bowlPoint(a,offset+run,height+.012),"#687582",0,up);
+        }
+        const count = Math.max(1,Math.floor((length*(1-aisle))/.73));
+        for (let seat = 0; seat < count; seat++) {
+          if (randomize() < .135) continue;
+          const fraction = aisle + (1-aisle) * ((seat+.32+randomize()*.32)/count);
+          const edge = a.map((v,k) => mix(v,b[k],fraction));
+          const p = bowlPoint(edge,offset+run*.53,height);
+          const facing = [-edge[2],-edge[3],0];
+          const across = [-facing[1],facing[0],0];
+          const body = .57 + randomize() * .27;
+          const point = (horizontal, depth, z) => [p[0]+across[0]*horizontal+facing[0]*depth,
+            p[1]+across[1]*horizontal+facing[1]*depth,p[2]+z];
+          const garment = shade(clothes), skin = shade(faces);
+          structure.quad(point(-.13,.07,.12),point(.13,.07,.12),point(.20,.045,body),point(-.20,.045,body),garment,6,facing);
+          structure.quad(point(-.20,.045,body),point(.20,.045,body),point(.145,-.21,body-.12),point(-.145,-.21,body-.12),garment,6,up);
+          const head = body+.14;
+          const top = point(.007,.026,head+.108), nose = point(0,.116,head-.041);
+          structure.triangle(point(-.099,.027,head-.080),nose,top,skin,6,facing);
+          structure.triangle(nose,point(.099,.027,head-.080),top,skin,6,facing);
+        }
+      }
+    }
+
+    for (const [index,[a,b]] of bowl.entries()) {
+      const ax = a[0], ay = a[1];
+      const outer = (grow,z) => [bowlPoint(a,grow,z),bowlPoint(b,grow,z)];
+      function fascia(grow, low, high, paint, material = 0) {
+        const [al,bl] = outer(grow,low), [ah,bh] = outer(grow,high);
+        structure.quad(al,ah,bh,bl,paint,material);
+      }
+      function platform(inner, outerOffset, height, color) {
+        const [al,bl] = outer(inner,height), [ah,bh] = outer(outerOffset,height);
+        structure.quad(al,bl,bh,ah,color,0,up);
+      }
+      fascia(-1.04,.0,.77,"#111b27");
+      fascia(-1.12,.16,.67,boards[index%boards.length],3);
+      fascia(-1.1,.69,.755,index%6===0?"#94bd90":"#779da9",5);
+      platform(-1.12,.15,.77,"#39414c");
+      fascia(.08,.77,1.50,"#313f4c");
+      stands(a,b,.20,1.49,11,.82,.59);
+      platform(9.22,11.0,7.42,"#3d4e60");
+      fascia(9.88,7.59,8.77,"#152231");
+      fascia(9.85,7.81,8.45,windows[index%windows.length],5);
+      fascia(9.82,8.59,8.64,"#88a9bd",5);
+      fascia(9.76,8.86,9.14,"#6a7d8e");
+      stands(a,b,10.65,9.32,13,.89,.65);
+      platform(22.1,24.7,17.08,"#293b4b");
+      fascia(24.72,17.08,22.68,"#263345");
+      fascia(24.77,22.68,23.14,"#415468");
+      const nearSide = a[3] > .45 && b[3] > .45;
+      if (!nearSide) {
+        const [al,bl] = outer(6.8,25.15), [ah,bh] = outer(25.24,28.75);
+        structure.quad(al,bl,bh,ah,roofPanels[index%roofPanels.length],0,[0,0,-1]);
+        fascia(6.8,24.42,25.28,"#1b293b");
+        fascia(6.77,24.45,24.56,"#415c78",5);
+        fascia(6.77,25.03,25.14,"#a6bfd6",5);
+        structure.beam(bowlPoint(a,7.11,24.78),bowlPoint(a,25.04,28.50),.112,"#52647a",4);
+        if (index%2===0) {
+          structure.beam(bowlPoint(a,13.18,25.92),bowlPoint(a,24.99,20.13),.115,"#41566b",4);
+          structure.beam(bowlPoint(a,24.81,17.16),[ax+a[2]*24.98,ay+a[3]*24.98,28.68],.148,"#516476",5);
+        }
+      }
+    }
+
+    for (const [i,source] of COVERAGE_LIGHTS.entries()) {
+      const [x,y,z] = source;
+      const inward = y < 0 ? 1 : -1;
+      const face = [0,inward,-.18];
+      structure.quad([x-2.73,y,z-.62],[x+2.73,y,z-.62],[x+2.73,y,z+.55],[x-2.73,y,z+.55],"#25354a",0,face);
+      structure.beam([x-1.75,y,z+.53],[x-1.75,y-inward*5.4,z+2.3],.13,"#566579",5);
+      structure.beam([x+1.75,y,z+.53],[x+1.75,y-inward*5.4,z+2.3],.13,"#566579",5);
+      if (inward < 0) {
+        for (const side of [-1,1]) {
+          structure.beam([x+side*1.75,y+5.4,8.0],[x+side*1.75,y+5.4,z+2.3],.22,"#435267",5);
+        }
+      }
+      for (let row=0;row<2;row++) {
+        for (let col=0;col<12;col++) {
+          const xx=x-2.51+col*.454, zz=z-.45+row*.49, yy=y+inward*.062;
+          structure.quad([xx,yy,zz],[xx+.399,yy,zz],[xx+.399,yy,zz+.352],[xx,yy,zz+.352],
+            i === 0 || i === 7 ? "#e0f3ff" : "#c9e0fb",4,face);
+        }
+      }
+    }
+    return {
+      stadium: new Float32Array(structure.data),
+      fieldObjects: new Float32Array(objects.data),
+      net: new Float32Array(net.flat())
+    };
+  }
+
+  const STADIUM_LIGHTING = `
+    precision highp sampler2DShadow;
+    uniform vec3 eyePosition;
+    uniform vec3 lamp0;
+    uniform vec3 lamp1;
+    uniform vec3 ray0;
+    uniform vec3 ray1;
+    uniform mat4 lampView0;
+    uniform mat4 lampView1;
+    uniform sampler2DShadow shadow0;
+    uniform sampler2DShadow shadow1;
+
+    float visibility(sampler2DShadow depthMap, vec4 clip, float bias) {
+      vec3 point = clip.xyz / clip.w * .5 + .5;
+      if (clip.w <= 0.0 || any(lessThan(point,vec3(.001))) || any(greaterThan(point,vec3(.999)))) return 1.0;
+      float radius = mix(.78,1.67,smoothstep(26.0,113.0,clip.w)) / 1536.0;
+      float depth = point.z - bias * clamp(61.0 / clip.w,.51,1.21);
+      return .25 * (
+        texture(depthMap,vec3(point.xy+vec2(-radius,-radius),depth)) +
+        texture(depthMap,vec3(point.xy+vec2(radius,-radius),depth)) +
+        texture(depthMap,vec3(point.xy+vec2(-radius,radius),depth)) +
+        texture(depthMap,vec3(point.xy+vec2(radius,radius),depth))
+      );
+    }
+
+    float lampIntensity(vec3 point, vec3 normal, vec3 source, vec3 ray) {
+      vec3 offset = source - point;
+      float squareDistance = dot(offset,offset);
+      vec3 direction = offset * inversesqrt(max(1.0,squareDistance));
+      float cone = smoothstep(.31,.85,dot(-direction,ray));
+      return (5550.0 / (2950.0 + squareDistance)) * cone * (.107 + .893 * max(dot(normal,direction),0.0));
+    }
+
+    vec3 pitchLight(vec3 paint, vec3 normal, vec3 point) {
+      float gain0 = lampIntensity(point,normal,lamp0,ray0);
+      float gain1 = lampIntensity(point,normal,lamp1,ray1);
+      float a = visibility(shadow0,lampView0*vec4(point,1.0),.00048);
+      float b = visibility(shadow1,lampView1*vec4(point,1.0),.00048);
+      vec3 ambient = mix(vec3(.33,.38,.45),vec3(.51,.57,.65),normal.z*.5+.5);
+      vec3 direct = gain0 * mix(.13,1.0,a) * vec3(.60,.71,.86) +
+                    gain1 * mix(.13,1.0,b) * vec3(.87,.80,.67);
+      return paint * (ambient + direct);
+    }
+
+    vec3 stadiumFog(vec3 paint, vec3 point, float thickness) {
+      float fog = 1.0 - exp(-max(distance(eyePosition,point)-92.0,0.0) * thickness);
+      return mix(paint,vec3(.084,.119,.175),fog);
+    }`;
+
+  const STADIUM_VERTEX = `#version 300 es
+    precision highp float;
+    layout(location=0) in vec3 position;
+    layout(location=1) in vec3 normal;
+    layout(location=2) in vec3 paint;
+    layout(location=3) in float material;
+    uniform mat4 viewpoint;
+    uniform float time;
+    out vec3 point;
+    out vec3 facing;
+    out vec3 tint;
+    flat out float kind;
+    void main() {
+      point = position;
+      if (material == 7.0) {
+        point.y += sin(position.x * 11.0 + time * 5.2) * .066;
+      }
+      facing = normal;
+      tint = paint;
+      kind = material;
+      gl_Position = viewpoint * vec4(point,1.0);
+    }`;
+
+  const STADIUM_FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec3 point;
+    in vec3 facing;
+    in vec3 tint;
+    flat in float kind;
+    uniform sampler2D turfGrain;
+    uniform float time;
+    out vec4 outputColor;
+    ${STADIUM_LIGHTING}
+
+    void main() {
+      vec3 paint = tint;
+      vec3 normal = normalize(facing);
+      if (kind == 1.0 || kind == 2.0) {
+        vec2 texel = texture(turfGrain,point.xy * .43).rg;
+        float broad = texture(turfGrain,point.xy * .068 + .119).g;
+        float micro = texel.r - .5;
+        float mottled = texel.g * .61 + broad * .39 - .5;
+        if (kind == 1.0) {
+          float cut = smoothstep(-.022,.022,sin(point.x * .35904));
+          paint = mix(vec3(.149,.318,.148),vec3(.189,.378,.167),cut);
+          paint += vec3(.060,.082,.045) * mottled + vec3(.117,.132,.063) * micro;
+          float boundary = max(max(-point.x,point.x-105.0),max(-point.y,point.y-68.0));
+          paint *= 1.0 - .24 * smoothstep(.032,5.8,boundary);
+          float goal = min(abs(point.x),abs(point.x-105.0));
+          float wear = (1.0-smoothstep(2.0,9.5,goal)) *
+            (1.0-smoothstep(3.5,9.75,abs(point.y-34.0))) * (.26 + .36*texel.g);
+          paint = mix(paint,vec3(.249,.351,.174),wear);
+        } else {
+          paint *= .87 + texel.r * .17;
+        }
+        paint = pitchLight(paint,normal,point);
+      } else if (kind == 4.0) {
+        paint *= 1.13;
+      } else {
+        float shade = .57 + .33 * max(dot(normal,normalize(vec3(.34,-.48,.81))),0.0);
+        if (kind == 6.0) shade = .65 + .31 * max(normal.z,0.0);
+        paint *= vec3(shade*.86,shade*.96,shade*1.06);
+        if (kind == 3.0) {
+          float axis = abs(normal.y) > .74 ? point.x : point.y;
+          float strip = smoothstep(.19,.23,fract(axis*.30)) * (1.0-smoothstep(.67,.73,fract(axis*.30)));
+          float seam = smoothstep(.27,.36,fract((point.z + axis*.012)*5.0)) * .59;
+          paint = mix(paint,paint*1.88 + vec3(.035,.077,.065), strip*seam);
+        } else if (kind == 5.0) {
+          paint *= 1.19;
+        } else if (point.z < 2.8 && point.x > -4.3 && point.x < 109.3 && point.y > -.75 && point.y < 68.75) {
+          paint = pitchLight(tint,normal,point);
+        }
+      }
+      outputColor = vec4(stadiumFog(paint,point,kind == 4.0 ? .00065 : .00250),1.0);
+    }`;
+
+  const DEPTH_VERTEX = `#version 300 es
+    precision highp float;
+    layout(location=0) in vec3 position;
+    #ifdef RIGGED
+      layout(location=3) in vec3 origin;
+      layout(location=4) in vec3 axisX;
+      layout(location=5) in vec3 axisY;
+      layout(location=6) in vec3 axisZ;
+    #endif
+    uniform mat4 viewpoint;
+    void main() {
+      vec3 world = position;
+      #ifdef RIGGED
+        world = origin + mat3(axisX,axisY,axisZ) * position;
+      #endif
+      gl_Position = viewpoint * vec4(world,1.0);
+    }`;
+
+  const DEPTH_FRAGMENT = `#version 300 es
+    precision mediump float;
+    void main() {}`;
+
+  const NET_FRAGMENT = `#version 300 es
+    precision mediump float;
+    out vec4 paint;
+    void main() { paint = vec4(.67,.78,.84,.28); }`;
+
+  const GLOW_VERTEX = `#version 300 es
+    precision highp float;
+    uniform mat4 viewpoint;
+    uniform vec3 source;
+    out vec2 glow;
+    const vec2 corners[6] = vec2[6](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
+    void main() {
+      glow = corners[gl_VertexID];
+      vec4 center = viewpoint * vec4(source,1.0);
+      float apparent = clamp(128.0 / center.w,.44,1.31);
+      gl_Position = center;
+      gl_Position.xy += glow * vec2(.135,.207) * apparent * center.w;
+    }`;
+
+  const GLOW_FRAGMENT = `#version 300 es
+    precision mediump float;
+    in vec2 glow;
+    out vec4 paint;
+    void main() {
+      float r = dot(glow,glow);
+      float outer = exp(-r*4.5) * max(0.0,1.0-r);
+      float center = exp(-dot(glow*vec2(1.23,1.9),glow)*16.0);
+      float flare = exp(-abs(glow.y)*31.0) * exp(-glow.x*glow.x*4.4) * max(0.0,1.0-r);
+      paint = vec4(.60,.77,1.0,outer*.155 + center*.27 + flare*.13);
+    }`;
+
+  function linkProgram(gl, vertexSource, fragmentSource) {
+    function compile(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader,source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) {
+        const message = gl.getShaderInfoLog(shader);
+        gl.deleteShader(shader);
+        throw new Error(message);
+      }
+      return shader;
+    }
+    const vertex = compile(gl.VERTEX_SHADER,vertexSource);
+    const fragment = compile(gl.FRAGMENT_SHADER,fragmentSource);
+    const program = gl.createProgram();
+    gl.attachShader(program,vertex);
+    gl.attachShader(program,fragment);
+    gl.linkProgram(program);
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    return program;
+  }
+
+  function makeTurfTexture(gl) {
+    const size = 256;
+    const texels = new Uint8Array(size * size * 4);
+    const patches = new Float32Array(32 * 32);
+    let state = 823;
+    function noise() {
+      state = (Math.imul(state,1664525)+1013904223) >>> 0;
+      return state / 4294967296;
+    }
+    for (let i=0;i<patches.length;i++) patches[i] = noise();
+    for (let y=0;y<size;y++) {
+      for (let x=0;x<size;x++) {
+        const col=x>>3, row=y>>3;
+        const fx=ease(0,8,x&7), fy=ease(0,8,y&7);
+        const a=mix(patches[row*32+col],patches[row*32+((col+1)&31)],fx);
+        const next=((row+1)&31)*32;
+        const b=mix(patches[next+col],patches[next+((col+1)&31)],fx);
+        const i=(x+y*size)*4;
+        texels[i] = Math.round(25+noise()*213);
+        texels[i+1] = Math.round(mix(a,b,fy)*255);
+        texels[i+3] = 255;
+      }
+    }
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,size,size,0,gl.RGBA,gl.UNSIGNED_BYTE,texels);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
+
+  function staticVenueMesh(gl, data, simple = false) {
+    const array = gl.createVertexArray();
+    gl.bindVertexArray(array);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+    const attributes = simple ? [3] : [3,3,3,1];
+    const size = simple ? 3 : 10;
+    let offset = 0;
+    attributes.forEach((width,index) => {
+      gl.enableVertexAttribArray(index);
+      gl.vertexAttribPointer(index,width,gl.FLOAT,false,size*4,offset*4);
+      offset += width;
+    });
+    return { array, count: data.length / size };
+  }
+
+  function shadowTarget(gl, index, lamp) {
+    const frame = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,frame);
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2 + index);
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,SHADOW_SIZE,SHADOW_SIZE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_FUNC,gl.LEQUAL);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,texture,0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error("The stadium shadow map is unsupported.");
+    return { frame, light: lamp, matrix: viewMatrix(lamp.source,lamp.aim,115,1,9,180) };
+  }
+
+  function buildStadiumRenderer(gl, athleteProgram) {
+    const { stadium, fieldObjects, net } = makeStadiumGeometry();
+    const venue = staticVenueMesh(gl,stadium);
+    const props = staticVenueMesh(gl,fieldObjects);
+    const nets = staticVenueMesh(gl,net,true);
+    const stage = linkProgram(gl,STADIUM_VERTEX,STADIUM_FRAGMENT);
+    const depth = linkProgram(gl,DEPTH_VERTEX,DEPTH_FRAGMENT);
+    const actorDepth = linkProgram(gl,DEPTH_VERTEX.replace("#version 300 es","#version 300 es\n#define RIGGED"),DEPTH_FRAGMENT);
+    const netProgram = linkProgram(gl,DEPTH_VERTEX,NET_FRAGMENT);
+    const glow = linkProgram(gl,GLOW_VERTEX,GLOW_FRAGMENT);
+    const empty = gl.createVertexArray();
+    const stageView = gl.getUniformLocation(stage,"viewpoint");
+    const stageTime = gl.getUniformLocation(stage,"time");
+    const depthView = gl.getUniformLocation(depth,"viewpoint");
+    const actorDepthView = gl.getUniformLocation(actorDepth,"viewpoint");
+    const netView = gl.getUniformLocation(netProgram,"viewpoint");
+    const glowView = gl.getUniformLocation(glow,"viewpoint");
+    const glowSource = gl.getUniformLocation(glow,"source");
+    const shadows = FLOODLIGHTS.map((lamp,index) => shadowTarget(gl,index,lamp));
+    makeTurfTexture(gl);
+
+    function configureLights(program) {
+      gl.useProgram(program);
+      shadows.forEach(({light,matrix},index) => {
+        gl.uniform1i(gl.getUniformLocation(program,"shadow"+index),2+index);
+        gl.uniformMatrix4fv(gl.getUniformLocation(program,"lampView"+index),false,matrix);
+        gl.uniform3fv(gl.getUniformLocation(program,"lamp"+index),light.source);
+        gl.uniform3fv(gl.getUniformLocation(program,"ray"+index),unit3(subtract3(light.aim,light.source)));
+      });
+      return gl.getUniformLocation(program,"eyePosition");
+    }
+    const athleteEye = configureLights(athleteProgram);
+    const stageEye = configureLights(stage);
+    gl.uniform1i(gl.getUniformLocation(stage,"turfGrain"),1);
+
+    function draw(mesh, type = gl.TRIANGLES) {
+      gl.bindVertexArray(mesh.array);
+      gl.drawArrays(type,0,mesh.count);
+    }
+    return {
+      start(view, drawActors) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.04,1.35);
+        gl.viewport(0,0,SHADOW_SIZE,SHADOW_SIZE);
+        for (const {frame,matrix} of shadows) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER,frame);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          gl.useProgram(depth);
+          gl.uniformMatrix4fv(depthView,false,matrix);
+          draw(props);
+          gl.useProgram(actorDepth);
+          gl.uniformMatrix4fv(actorDepthView,false,matrix);
+          drawActors();
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
+        gl.clearColor(.037,.056,.090,1);
+        gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(stage);
+        gl.uniformMatrix4fv(stageView,false,view.matrix);
+        gl.uniform3fv(stageEye,view.eye);
+        gl.uniform1f(stageTime,view.time);
+        draw(venue);
+        draw(props);
+        gl.useProgram(athleteProgram);
+        gl.uniform3fv(athleteEye,view.eye);
+      },
+      finish(view) {
+        gl.enable(gl.BLEND);
+        gl.depthMask(false);
+        gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(netProgram);
+        gl.uniformMatrix4fv(netView,false,view.matrix);
+        draw(nets,gl.LINES);
+
+        gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+        gl.useProgram(glow);
+        gl.bindVertexArray(empty);
+        gl.uniformMatrix4fv(glowView,false,view.matrix);
+        for (const [x,y,z] of COVERAGE_LIGHTS) {
+          const forward = y < 0 ? .21 : -.21;
+          gl.uniform3f(glowSource,x,y+forward,z+.02);
+          gl.drawArrays(gl.TRIANGLES,0,6);
+        }
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
+    };
+  }
+
   const ATHLETE_VERTEX = `#version 300 es
     precision highp float;
     layout(location=0) in vec3 position;
@@ -2082,11 +2743,12 @@
     layout(location=6) in vec3 axisZ;
     layout(location=7) in vec3 color;
     layout(location=8) in vec2 material;
-    uniform vec3 camera;
+    uniform mat4 viewpoint;
     uniform bool portrait;
     out vec3 vNormal;
     out vec2 vUv;
     out vec3 vPosition;
+    out vec3 vWorld;
     flat out vec3 vColor;
     flat out vec2 vMaterial;
 
@@ -2096,6 +2758,7 @@
         + axisY * (normal.y / dot(axisY, axisY))
         + axisZ * (normal.z / dot(axisZ, axisZ));
       vPosition = position;
+      vWorld = world;
       vUv = uv;
       vColor = color;
       vMaterial = material;
@@ -2104,22 +2767,17 @@
         gl_Position = vec4(world.x * 2.5, (world.z - 1.27) * 1.52 - world.y * .20,
           -.33 * world.y - .09 * world.z, w);
       } else {
-        // Match Canvas's pitch projection so boots meet the ground markings.
-        float y = world.y / 68.0;
-        float w = 1.0 - .21 * y;
-        float depth = .79 * y / w;
-        vec2 pixel = vec2(600.0 + (world.x - 52.5) * (8.75 + 1.52 * depth),
-          153.0 + depth * 451.0 - world.z * (9.1 + 3.0 * depth));
-        vec2 clip = (pixel - camera.xy) * camera.z / vec2(600.0, -340.0);
-        gl_Position = vec4(clip * w, (.77 - (world.y + world.z * .67) * .022) * w, w);
+        gl_Position = viewpoint * vec4(world,1.0);
       }
     }`;
 
   const ATHLETE_FRAGMENT = `#version 300 es
     precision highp float;
+    /* venue lighting */
     in vec3 vNormal;
     in vec2 vUv;
     in vec3 vPosition;
+    in vec3 vWorld;
     flat in vec3 vColor;
     flat in vec2 vMaterial;
     uniform sampler2D numbers;
@@ -2184,6 +2842,9 @@
       float gloss = pow(max(dot(n, normalize(eye + key)), 0.0), 19.0) * sheen;
       vec3 lit = paint * (vec3(.51,.56,.61) + diffuse * vec3(.69,.67,.62) + bounce * vec3(.031,.065,.027));
       lit += edge * vec3(.065,.116,.17) + gloss * vec3(.97,.97,.89);
+      #ifdef VENUE_LIGHTING
+        lit = stadiumFog(pitchLight(paint,n,vWorld) + lit*.14, vWorld, .0013);
+      #endif
       outColor = vec4(lit, 1.0);
     }`;
 
@@ -2212,31 +2873,12 @@
   }
 
   function buildPlayerRenderer(surface, portrait, meshes, atlas) {
-    const gl = surface.getContext("webgl2", { alpha: true, antialias: true, depth: true });
+    const gl = surface.getContext("webgl2", { alpha: portrait, antialias: true, depth: true });
     if (!gl) return null;
-    function compile(type, source) {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        const message = gl.getShaderInfoLog(shader);
-        gl.deleteShader(shader);
-        throw new Error(message);
-      }
-      return shader;
-    }
-
-    const program = gl.createProgram();
-    const vertex = compile(gl.VERTEX_SHADER, ATHLETE_VERTEX);
-    const fragment = compile(gl.FRAGMENT_SHADER, ATHLETE_FRAGMENT);
-    gl.attachShader(program, vertex);
-    gl.attachShader(program, fragment);
-    gl.linkProgram(program);
-    gl.deleteShader(vertex);
-    gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-
-    const pitchView = gl.getUniformLocation(program, "camera");
+    const fragment = ATHLETE_FRAGMENT.replace("/* venue lighting */", portrait ? "" :
+      "#define VENUE_LIGHTING\n" + STADIUM_LIGHTING);
+    const program = linkProgram(gl,ATHLETE_VERTEX,fragment);
+    const pitchView = gl.getUniformLocation(program, "viewpoint");
     const stride = 17;
     const groups = Object.fromEntries(Object.entries(meshes).map(([name, mesh]) => {
       const vao = gl.createVertexArray();
@@ -2284,6 +2926,14 @@
     gl.depthFunc(gl.LEQUAL);
     gl.clearColor(0, 0, 0, 0);
     const batches = Object.values(groups);
+    const venue = portrait ? null : buildStadiumRenderer(gl,program);
+    function drawActors() {
+      for (const batch of batches) {
+        if (batch.length === 0) continue;
+        gl.bindVertexArray(batch.vao);
+        gl.drawElementsInstanced(gl.TRIANGLES,batch.indexCount,gl.UNSIGNED_SHORT,0,batch.length);
+      }
+    }
 
     return {
       available: () => !gl.isContextLost(),
@@ -2299,17 +2949,22 @@
         batch.data[index + 16] = number;
       },
       draw(view) {
-        gl.viewport(0, 0, surface.width, surface.height);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        gl.uniform3f(pitchView, view.x, view.y, view.zoom);
         for (const batch of batches) {
           if (batch.length === 0) continue;
-          gl.bindVertexArray(batch.vao);
           gl.bindBuffer(gl.ARRAY_BUFFER, batch.instances);
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, batch.data, 0, batch.length * stride);
-          gl.drawElementsInstanced(gl.TRIANGLES, batch.indexCount, gl.UNSIGNED_SHORT, 0, batch.length);
-          batch.length = 0;
         }
+        if (venue) {
+          venue.start(view,drawActors);
+          gl.uniformMatrix4fv(pitchView,false,view.matrix);
+        } else {
+          gl.viewport(0,0,surface.width,surface.height);
+          gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+          gl.useProgram(program);
+        }
+        drawActors();
+        if (venue) venue.finish(view);
+        for (const batch of batches) batch.length = 0;
       }
     };
   }
@@ -2320,16 +2975,24 @@
       try {
         renderer = buildPlayerRenderer(surface, portrait, meshes, atlas);
       } catch (error) {
-        console.warn("Could not initialize the 3D players.", error.message);
+        console.warn("Could not initialize the 3D rendering.", error.message);
         renderer = null;
       }
       surface.hidden = !renderer;
+      if (!portrait) {
+        backdrop.hidden = Boolean(renderer);
+        if (!renderer) buildBackdrop();
+      }
       dirty = true;
     }
     surface.addEventListener("webglcontextlost", event => {
       event.preventDefault();
       renderer = null;
       surface.hidden = true;
+      if (!portrait) {
+        backdrop.hidden = false;
+        buildBackdrop();
+      }
       dirty = true;
     });
     surface.addEventListener("webglcontextrestored", restore);
@@ -2548,7 +3211,7 @@
     g.restore();
   }
 
-  function drawBall(ball, paintSurface) {
+  function drawBall(ball) {
     const p = project(ball.x, ball.y, ball.z);
     const shadow = project(ball.x, ball.y);
     const g = ctx;
@@ -2558,7 +3221,6 @@
       strokeShape(g, [[tail.x, tail.y], [p.x, p.y]], 2.2, "#f7fce857");
     }
     oval(g, shadow.x + 1.6 + ball.z * 2.2, shadow.y + 2.2, size + 1 + ball.z, 1.65 + ball.z * .3, .11, "#111e19a5");
-    if (!paintSurface) return;
     dot(g, p.x, p.y, size + .65, "#1a292a");
     dot(g, p.x, p.y, size, "#f6f9eb");
     dot(g, p.x + size * .18, p.y + size * .24, size * .39, "#45534a");
@@ -2677,7 +3339,7 @@
     return view;
   }
 
-  function moveCamera(ball, dt) {
+  function moveFallbackCamera(ball, dt) {
     const phase = match.phase;
     const active = phase === "countdown" || phase === "play" || phase === "restart" || phase === "goal";
     const follow = camera.follow && active;
@@ -2699,32 +3361,65 @@
     camera.y = clamp(mix(camera.y, y, speed), paddingY, HEIGHT - paddingY);
   }
 
-  function drawGrounding(pose) {
+  function frameStadium(ball, dt, time, advance) {
+    const view = stadiumView;
+    if (advance) {
+      const phase = match.phase;
+      const active = phase === "countdown" || phase === "play" || phase === "restart" || phase === "goal";
+      const following = camera.follow && active;
+      const scorer = following && phase === "goal" ? match.scorer : null;
+      const player = match.selected.pose || match.selected;
+      const x = !following ? MID_X : scorer ? mix(scorer.x,ball.x,.19) : mix(ball.x,player.x,.15);
+      const y = !following ? MID_Y - 1 : scorer ? scorer.y : mix(MID_Y-1,ball.y,.43);
+      const separated = ease(29,67,Math.abs(ball.x-player.x));
+      const targetDistance = !following ? 1 : scorer ? .545 : phase === "countdown" ? .89 : mix(.74,.94,separated);
+      const response = reducedMotion ? 1 : 1 - Math.exp(-dt * (scorer ? 4.4 : 3.6));
+      view.x = mix(view.x,clamp(x,scorer ? 8 : 18,FIELD-(scorer ? 8 : 18)),response);
+      view.y = mix(view.y,clamp(y,12,DEPTH-12),response);
+      view.z = mix(view.z,scorer ? 2.15 : following ? 4.5 : 7.3,response);
+      view.distance = mix(view.distance,targetDistance,response);
+      view.angle = mix(view.angle,-.037+(following ? (view.x-MID_X)*.0036 : 0),response);
+      view.time = reducedMotion ? 0 : time;
+    }
+    view.eye = [
+      view.x + Math.sin(view.angle) * 93 * view.distance,
+      view.y + Math.cos(view.angle) * 90 * view.distance,
+      view.z + 94 * view.distance
+    ];
+    view.matrix = viewMatrix(view.eye,[view.x,view.y,view.z],38.2,WIDTH/HEIGHT,2.1,392);
+    return view;
+  }
+
+  function drawPitchMarker(pose, matrix) {
     const player = pose.actor;
     const selected = player === match.selected;
     const target = player === match.ball.target && player.team === human;
-    const point = project(pose.x, pose.y);
-    const scale = .90 + point.depth * .25;
-    oval(ctx, point.x + 6 * scale, point.y + 2.8 * scale, 11.6 * scale, 3.6 * scale, .29, "#061a1657");
-    oval(ctx, point.x, point.y + .9, 5.8 * scale, 2.75 * scale, -.08, "#061a175c");
     if (!selected && !target) return;
-    const radius = selected ? 11 * scale : 8 * scale;
-    ctx.beginPath();
-    ctx.ellipse(point.x, point.y + 1, radius, radius * .47, 0, 0, TAU);
-    ctx.fillStyle = selected ? "#cfee4738" : "#fff5b21c";
+    const radius = selected ? 1.13 : .88;
+    function outline(turns) {
+      ctx.beginPath();
+      const steps = Math.max(4,Math.ceil(28*turns));
+      for (let i=0;i<=steps;i++) {
+        const angle = Math.PI + i / steps * turns * TAU;
+        const p = worldPoint(matrix,pose.x+radius*Math.cos(angle),pose.y+radius*Math.sin(angle),.022);
+        if (i === 0) ctx.moveTo(p.x,p.y);
+        else ctx.lineTo(p.x,p.y);
+      }
+    }
+    outline(1);
+    ctx.fillStyle = selected ? "#cfee472c" : "#fff5b214";
     ctx.fill();
     ctx.strokeStyle = selected ? "#d9fc69" : "#fff4ad";
-    ctx.lineWidth = selected ? 1.6 : 1.15;
+    ctx.lineWidth = selected ? 1.7 : 1.15;
     ctx.stroke();
     if (pose.charge > 0) {
-      ctx.beginPath();
-      ctx.ellipse(point.x, point.y + 1, radius, radius * .47, 0, Math.PI, Math.PI + pose.charge * TAU);
+      outline(pose.charge);
       ctx.strokeStyle = "#ffcb68";
       ctx.lineWidth = 2.4;
       ctx.stroke();
     }
     if (selected) {
-      const marker = project(pose.x, pose.y, 1.97 * MODEL_SCALE + pose.hop);
+      const marker = worldPoint(matrix,pose.x,pose.y,2.08*MODEL_SCALE+pose.hop);
       ctx.beginPath();
       ctx.moveTo(marker.x - 5.7, marker.y - 9);
       ctx.lineTo(marker.x + 5.7, marker.y - 9);
@@ -2736,6 +3431,16 @@
       ctx.strokeStyle = "#233419";
       ctx.stroke();
     }
+  }
+
+  function drawShotTrail(ball,matrix) {
+    if (ball.kind !== "shot" || Math.hypot(ball.vx,ball.vy) < 20) return;
+    const front = worldPoint(matrix,ball.x,ball.y,ball.z+.14);
+    const back = worldPoint(matrix,ball.x-ball.vx*.049,ball.y-ball.vy*.049,Math.max(.09,ball.z-ball.vz*.059));
+    const shade = ctx.createLinearGradient(back.x,back.y,front.x,front.y);
+    shade.addColorStop(0,"#edf6e800");
+    shade.addColorStop(1,"#f5fae88c");
+    strokeShape(ctx,[[back.x,back.y],[front.x,front.y]],1.65,shade);
   }
 
   let previewActor = null;
@@ -2764,31 +3469,29 @@
     const ball = sampleBall(alpha);
     const athletes = match.players.map(player => sampleActor(player, alpha, dt, renderTime));
     athletes.push(sampleActor(match.ref, alpha, dt, renderTime));
-    if (advance) moveCamera(ball, dt);
     const renderer = getPitchRenderer();
-
-    const shiftX = (WIDTH / 2 - camera.x) / WIDTH * 100;
-    const shiftY = (HEIGHT / 2 - camera.y) / HEIGHT * 100;
-    backdrop.style.transform = "scale(" + camera.zoom + ") translate(" + shiftX + "%," + shiftY + "%)";
     ctx.clearRect(0, 0, WIDTH, HEIGHT);
-    ctx.save();
-    ctx.translate(WIDTH / 2, HEIGHT / 2);
-    ctx.scale(camera.zoom, camera.zoom);
-    ctx.translate(-camera.x, -camera.y);
     if (renderer) {
-      for (const pose of athletes) {
-        drawGrounding(pose);
-        queueAthlete(renderer, pose);
-      }
-      drawBall(ball, false);
+      const view = frameStadium(ball,dt,renderTime,advance);
+      for (const pose of athletes) queueAthlete(renderer,pose);
       queueBall(renderer, ball, ball.spin);
-      renderer.draw(camera);
+      renderer.draw(view);
+      drawShotTrail(ball,view.matrix);
+      for (const pose of athletes) drawPitchMarker(pose,view.matrix);
     } else {
+      if (advance) moveFallbackCamera(ball,dt);
+      const shiftX = (WIDTH / 2 - camera.x) / WIDTH * 100;
+      const shiftY = (HEIGHT / 2 - camera.y) / HEIGHT * 100;
+      backdrop.style.transform = "scale(" + camera.zoom + ") translate(" + shiftX + "%," + shiftY + "%)";
+      ctx.save();
+      ctx.translate(WIDTH / 2,HEIGHT / 2);
+      ctx.scale(camera.zoom,camera.zoom);
+      ctx.translate(-camera.x,-camera.y);
       athletes.sort((a, b) => a.y - b.y);
       for (const pose of athletes) drawAthlete(pose, pose.actor === match.ref);
-      drawBall(ball, true);
+      drawBall(ball);
+      ctx.restore();
     }
-    ctx.restore();
     drawRadar();
     drawKitPreview(now);
   }
@@ -3110,7 +3813,9 @@
     No players on the field, no iconic real stadium, no readable text, no watermark, no logos, no graphic overlays.
   */
   const venueImage = new Image();
-  venueImage.onload = buildBackdrop;
+  venueImage.onload = () => {
+    if (!backdrop.hidden) buildBackdrop();
+  };
   for (const surface of [canvas, backdrop, $("radar"), $("formation-map")]) {
     surface.addEventListener("contextrestored", () => {
       buildBackdrop();
@@ -3125,6 +3830,17 @@
   const atlas = shirtNumberAtlas();
   const getPitchRenderer = playerSurface(playersSurface, false, makePlayerMeshes(false), atlas);
   const getKitRenderer = playerSurface(kitSurface, true, makePlayerMeshes(true), atlas);
+  const renderSize = new ResizeObserver(() => {
+    if (!playersSurface.clientWidth) return;
+    const width = clamp(Math.round(playersSurface.clientWidth * Math.min(devicePixelRatio,2)),540,WIDTH);
+    const height = Math.round(width * HEIGHT / WIDTH);
+    if (playersSurface.width !== width || playersSurface.height !== height) {
+      playersSurface.width = width;
+      playersSurface.height = height;
+      dirty = true;
+    }
+  });
+  renderSize.observe(playersSurface);
   function frame(now) {
     const dt = clamp((now - lastTime) / 1000, 0, .086);
     accumulator += dt;
@@ -3149,7 +3865,6 @@
 
   newMatch();
   syncCameraControl();
-  buildBackdrop();
   requestAnimationFrame(frame);
 })();
 </script>
