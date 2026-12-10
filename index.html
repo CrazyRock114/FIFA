@@ -367,6 +367,78 @@
   .notice[data-kind="goal"] { top: 22%; background: var(--lime); border-color: var(--lime); }
   .notice[data-kind="goal"] strong, .notice[data-kind="goal"] small { color: #19220d; }
 
+  .replay-hud {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(#080b12a6 0, transparent 22%, transparent 68%, #070b12dc 100%);
+  }
+  .arena .scorebug, .arena .stage-actions { z-index: 1; }
+  .replay-shutter { position: absolute; inset: 0; opacity: 0; background: #101720; }
+  .replay-badge {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    padding: 5px;
+    gap: 7px;
+    border: 1px solid #82929d62;
+    border-radius: 7px;
+    background: #111820eb;
+    box-shadow: 0 4px 16px #060b117d;
+    color: #e7edf2;
+    font-size: 11px;
+    font-weight: 760;
+  }
+  .replay-badge strong {
+    padding: 3px 7px;
+    border-radius: 3px;
+    background: var(--lime);
+    color: #19220e;
+    letter-spacing: .075em;
+    text-transform: uppercase;
+  }
+  #replay-speed { min-width: 3.1em; padding-right: 4px; text-align: center; font-variant-numeric: tabular-nums; }
+  .replay-bar {
+    position: absolute;
+    right: 15px;
+    bottom: 15px;
+    left: 15px;
+    display: grid;
+    gap: 9px;
+    padding: 10px;
+    border: 1px solid #81909950;
+    border-radius: 9px;
+    background: #121921f4;
+    box-shadow: 0 6px 23px #060a0fb8;
+    pointer-events: auto;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .replay-progress { height: 2px; overflow: hidden; background: #8a9baa60; border-radius: 2px; }
+  .replay-progress span { display: block; width: 100%; height: 100%; transform: scaleX(0); transform-origin: left; background: var(--lime); }
+  .replay-actions { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .replay-scorer { flex: 1; color: #e8edf1; font-size: 13px; font-weight: 700; white-space: nowrap; }
+  .replay-angles { display: flex; gap: 4px; }
+  .replay-angle, .replay-skip {
+    white-space: nowrap;
+    min-height: 35px;
+    padding: 0 10px;
+    border: 1px solid #52606c6a;
+    border-radius: 6px;
+    background: #232e38;
+    color: #d2dbe4;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .replay-angle:hover { background: #34444f; }
+  .replay-angle[aria-pressed="true"] { border-color: #b6d568a1; color: var(--lime); background: #2b382a; }
+  .replay-skip { background: var(--lime); border-color: var(--lime); color: #19220e; }
+  .replay-skip:hover { background: #e4ff91; }
+  .game-shell.in-replay .player-hud, .game-shell.in-replay .radar-frame,
+  .game-shell.in-replay .period-hud, .game-shell.in-replay .touch-deck { visibility: hidden; }
+
   .setup {
     display: flex;
     flex-direction: column;
@@ -725,6 +797,12 @@
     #radar { width: 45px; height: 23px; }
     .notice { padding: 7px 14px; }
     .notice small { font-size: 9px; }
+    .replay-badge { top: 36px; left: 6px; transform: none; padding: 3px; gap: 4px; border-radius: 5px; font-size: 9px; }
+    .replay-badge strong { padding: 2px 5px; }
+    .replay-bar { gap: 5px; right: 5px; left: 5px; bottom: 5px; border-radius: 6px; padding: 5px; }
+    .replay-scorer { display: none; }
+    .replay-actions { justify-content: space-between; gap: 3px; }
+    .replay-angle, .replay-skip { padding: 0 6px; min-height: 31px; border-radius: 4px; font-size: 10px; }
     .setup { padding: 13px; border-radius: 11px; }
     .setup h2 { font-size: 17px; }
     .teams { margin: 11px 0 9px; }
@@ -791,6 +869,22 @@
         </div>
         <div class="radar-frame" aria-hidden="true"><canvas id="radar" width="172" height="86"></canvas></div>
         <div class="period-hud"><span id="period">First half</span><span class="attack-arrow" id="attack-arrow" title="Attacking direction" aria-label="Attacking right">→</span></div>
+        <div class="replay-hud" id="replay-hud" role="group" aria-label="Goal replay" hidden>
+          <div class="replay-shutter" id="replay-shutter" aria-hidden="true"></div>
+          <div class="replay-badge"><strong>Replay</strong><span id="replay-speed">0.5×</span></div>
+          <div class="replay-bar">
+            <div class="replay-progress" aria-hidden="true"><span id="replay-progress"></span></div>
+            <div class="replay-actions">
+              <span class="replay-scorer" id="replay-scorer"></span>
+              <div class="replay-angles" role="group" aria-label="Replay camera angles">
+                <button type="button" class="replay-angle" data-replay-angle="0" aria-pressed="true">Broadcast</button>
+                <button type="button" class="replay-angle" data-replay-angle="1" aria-pressed="false">Pitchside</button>
+                <button type="button" class="replay-angle" data-replay-angle="2" aria-pressed="false">Behind goal</button>
+              </div>
+              <button type="button" class="replay-skip" id="replay-skip" title="Skip replay (Space)">Skip replay</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="touch-deck" aria-label="Touch controls">
         <div class="stick" id="stick" aria-label="Move joystick"><span class="stick-knob" id="stick-knob"></span></div>
@@ -871,6 +965,11 @@
   const backdrop = $("stadium-art");
   const scene = backdrop.getContext("2d", { alpha: false });
   const dialog = $("dialog");
+  const replayUI = {
+    hud: $("replay-hud"), speed: $("replay-speed"), scorer: $("replay-scorer"),
+    progress: $("replay-progress"), shutter: $("replay-shutter"), skip: $("replay-skip"),
+    angles: [...document.querySelectorAll("[data-replay-angle]")]
+  };
   const controls = {
     sides: [...document.querySelectorAll("[data-side]")],
     difficulty: $("difficulty"), length: $("length"), formation: $("formation"),
@@ -890,6 +989,7 @@
   const MID_Y = DEPTH / 2;
   const GOAL_HALF = 3.66;
   const STEP = 1 / 60;
+  const GOAL_BEAT = 1.06;
   const TEAMS = [
     {
       name: "Northbridge FC", color: "#58a3ff",
@@ -1013,6 +1113,8 @@
   }
 
   function arrangeKickoff(team) {
+    resetReplayHistory();
+    match.replay = null;
     for (const player of match.players) {
       const formation = player.team === human ? controls.formation.value : "433";
       const [x, y] = FORMATIONS[formation][player.index];
@@ -1066,6 +1168,9 @@
     controls.actionLabel.textContent = action;
     controls.actionIcon.classList.toggle("pausing", action === "Pause match");
     controls.pause.hidden = !live || phase === "half";
+    controls.camera.hidden = phase === "replay";
+    controls.shell.classList.toggle("in-replay", phase === "replay");
+    replayUI.hud.hidden = phase !== "replay";
     drawFormation();
   }
 
@@ -1158,6 +1263,7 @@
           <div><dt>Sprint · hold</dt><dd><kbd>Shift</kbd></dd></div>
           <div><dt>Switch player</dt><dd><kbd>Space</kbd></dd></div>
           <div><dt>Broadcast / full pitch</dt><dd><kbd>C</kbd></dd></div>
+          <div><dt>Replay camera / skip</dt><dd><kbd>C</kbd><kbd>Space</kbd></dd></div>
           <div><dt>Pause / resume</dt><dd><kbd>Esc</kbd></dd></div>
         </dl>
         <p>Steer to choose a pass recipient or aim a shot. On touchscreens, use the joystick and hold Shoot to charge.</p>
@@ -1549,17 +1655,23 @@
     const scorer = ball.lastKick?.team === team ? ball.lastKick : ball.lastTouch;
     const minute = Math.max(1, Math.ceil(match.time / 60));
     const name = scorer?.name || TEAMS[team].name;
+    const caption = name + " · " + minute + "′" + (scorer && scorer.team !== team ? " · Own goal" : "");
     match.score[team]++;
     match.scorer = scorer;
     match.restart = { team: 1 - team, end };
+    match.replay = {
+      goalTime: match.animationTime, end, caption, flight: ball.owner ? 0 : ball.age,
+      contactY: ball.y, scorerIndex: scorer ? match.players.indexOf(scorer) : -1
+    };
     ball.owner = null;
-    setNotice("Goal", name + " · " + minute + "′" + (scorer?.team !== team ? " · Own goal" : ""), "goal");
+    setNotice("Goal", caption, "goal");
     cancelCharge();
-    transition("goal", 2.45);
+    transition("goal", GOAL_BEAT);
     playEffect("goal");
   }
 
   function restartPlay(type, team, x, y) {
+    resetReplayHistory();
     const ball = newBall(x, y);
     match.ball = ball;
     const taker = type === "Goal kick" ? match.players[team * 11] : nearestOutfield(team, ball)[0];
@@ -1717,6 +1829,7 @@
     if (overlay) return false;
     const phase = match.phase;
     if (phase === "ready" || phase === "half" || phase === "full") return false;
+    if (phase === "replay") return tickReplay(dt);
     captureRenderStep();
     match.animationTime += dt;
     if (noticeUntil > 0) {
@@ -1739,9 +1852,13 @@
         ball.z = Math.max(0, ball.z - dt * 1.9);
         ball.vx *= Math.exp(-dt * 9);
         ball.vy *= Math.exp(-dt * 7);
+        recordReplayFrame();
       }
       if (match.timer <= 0) {
-        if (phase === "goal") arrangeKickoff(match.restart.team);
+        if (phase === "goal") {
+          startReplay();
+          return true;
+        }
         setNotice(phase === "restart" ? "" : "Kick off", "", "", .60);
         if (phase !== "restart") playEffect("whistle");
         transition("play");
@@ -1771,6 +1888,7 @@
       const receiver = ball.target?.team === human ? ball.target : nearestOutfield(human, ball)[0];
       if (distance(receiver, ball) + 8 < distance(match.selected, ball)) match.selected = receiver;
     }
+    if (match.phase === "play" || match.phase === "goal") recordReplayFrame();
     return true;
   }
 
@@ -3112,13 +3230,13 @@
       [tilt, 0, roll], [0, radius, 0], [-roll, 0, tilt], "#f3f2e8", 4);
   }
 
-  function drawAthlete(pose, referee = false) {
+  function drawAthlete(pose, referee = false, showMarkers = true) {
     const player = pose.actor;
     const g = ctx;
     const point = project(pose.x, pose.y);
     const scale = .92 + point.depth * .25;
-    const selected = player === match.selected;
-    const target = !selected && player === match.ball.target && player.team === human;
+    const selected = showMarkers && player === match.selected;
+    const target = showMarkers && !selected && player === match.ball.target && player.team === human;
     const kit = referee ? REF_KIT : player.keeper ? KEEPER_KITS[player.team] : TEAMS[player.team].kit;
     const skin = SKINS[player.tone];
     const faceX = -Math.sin(pose.yaw);
@@ -3127,7 +3245,7 @@
     const bounce = Math.abs(Math.sin(pose.cycle)) * pose.stride * 1.65 + pose.hop * 8;
     const lean = faceX * (.6 + 2.1 * pose.stride);
     const up = faceY < -.28;
-    const cheer = !reducedMotion && match.phase === "goal" && match.scorer === player;
+    const cheer = pose.celebrate > .19;
     const tint = selected ? "#dcff70" : "#f4efb6";
     const reach = match.phase === "play" && player.tackle > 0 ? 3.6 : 0;
 
@@ -3274,6 +3392,236 @@
     }
   }
 
+  const REPLAY_CAMERAS = [
+    { name: "Broadcast", fallback: "Wide", lead: 1.56, tail: .36, pace: .97, slow: .50 },
+    { name: "Pitchside", fallback: "Action", lead: .96, tail: .34, pace: .82, slow: .48 },
+    { name: "Behind goal", fallback: "Goal crop", lead: .86, tail: .43, pace: .84, slow: .46 }
+  ];
+  const REPLAY_FIELDS = ["x", "y", "yaw", "stride", "cycle", "charge", "celebrate", "hop"];
+  const HISTORY_LIMIT = Math.ceil(4.4 / STEP);
+  const replayHistory = { slots: [], poses: [], next: 0, count: 0, ball: null, spin: 0 };
+  let shutterAnimation = null;
+
+  function resetReplayHistory() {
+    replayHistory.next = replayHistory.count = 0;
+    replayHistory.poses.length = 0;
+    replayHistory.ball = null;
+  }
+
+  function recordReplayFrame() {
+    const history = replayHistory;
+    const count = match.players.length + 1;
+    const frame = history.slots[history.next] ||= {
+      data: new Float32Array(count * REPLAY_FIELDS.length), motions: new Array(count), ball: {}
+    };
+    const time = match.animationTime;
+    for (let index = 0; index < count; index++) {
+      const actor = match.players[index] || match.ref;
+      const pose = history.poses[index] = sampleActor(actor,1,STEP,time,history.poses[index]);
+      const offset = index * REPLAY_FIELDS.length;
+      for (let field = 0; field < REPLAY_FIELDS.length; field++) {
+        frame.data[offset + field] = pose[REPLAY_FIELDS[field]];
+      }
+      frame.motions[index] = pose.motion;
+    }
+
+    const ball = match.ball;
+    if (history.ball === ball) {
+      history.spin += Math.min(1.3,Math.hypot(ball.x-history.ballX,ball.y-history.ballY)) / BALL_RADIUS;
+    } else {
+      history.ball = ball;
+      history.spin = 0;
+    }
+    history.ballX = ball.x;
+    history.ballY = ball.y;
+    const saved = frame.ball;
+    saved.x = ball.x;
+    saved.y = ball.y;
+    saved.z = ball.z;
+    saved.vx = ball.vx;
+    saved.vy = ball.vy;
+    saved.vz = ball.vz;
+    saved.spin = history.spin;
+    saved.kind = ball.kind;
+    frame.time = time;
+    history.next = (history.next + 1) % HISTORY_LIMIT;
+    history.count = Math.min(HISTORY_LIMIT,history.count + 1);
+  }
+
+  function startReplay() {
+    const replay = match.replay;
+    const { slots, next, count } = replayHistory;
+    if (count < 2 || !replay) {
+      resumeAfterGoal();
+      return;
+    }
+    const first = (next - count + HISTORY_LIMIT) % HISTORY_LIMIT;
+    // No history is written during playback, so the clip can use the ring's frames directly.
+    replay.frames = Array.from({length:count},(_,index) => slots[(first+index)%HISTORY_LIMIT]);
+    replay.poses = [];
+    replay.ball = {};
+    replayUI.scorer.textContent = replay.caption;
+    clearInput();
+    setNotice("");
+    transition("replay");
+    selectReplayCamera(0);
+    updateAmbience();
+    playEffect("replay");
+  }
+
+  function resumeAfterGoal() {
+    const nextTeam = match.restart.team;
+    const focusedReplay = replayUI.hud.contains(document.activeElement);
+    shutterAnimation?.cancel();
+    arrangeKickoff(nextTeam);
+    clearInput();
+    camera.x = WIDTH / 2;
+    camera.y = HEIGHT * .48;
+    camera.zoom = 1;
+    stadiumView.x = MID_X;
+    stadiumView.y = MID_Y - 1;
+    stadiumView.z = 5.7;
+    stadiumView.distance = camera.follow ? .94 : 1;
+    stadiumView.angle = -.037;
+    setNotice("Kick off", "", "", .6);
+    transition("play");
+    updateAmbience();
+    playEffect("whistle");
+    if (focusedReplay) canvas.focus({preventScroll:true});
+  }
+
+  function replayPace(replay) {
+    const shot = REPLAY_CAMERAS[replay.angle];
+    return mix(shot.pace,shot.slow,ease(-1.04,-.32,replay.cursor-replay.goalTime));
+  }
+
+  function refreshReplayHUD(replay, realCamera) {
+    if (replay.realCamera !== realCamera) {
+      replay.realCamera = realCamera;
+      replayUI.angles.forEach((button,index) => {
+        const angle = REPLAY_CAMERAS[index];
+        button.textContent = realCamera ? angle.name : angle.fallback;
+      });
+    }
+    const duration = Math.max(STEP,replay.cutEnd-replay.cutStart);
+    const progress = clamp((replay.cursor-replay.cutStart)/duration,0,1);
+    replayUI.progress.style.transform = "scaleX(" + progress.toFixed(3) + ")";
+    const speed = replayPace(replay).toFixed(1) + "×";
+    if (replayUI.speed.textContent !== speed) replayUI.speed.textContent = speed;
+  }
+
+  function selectReplayCamera(index) {
+    if (overlay || match.phase !== "replay") return;
+    const replay = match.replay;
+    const angle = REPLAY_CAMERAS[index];
+    const clip = replay.frames;
+    const lead = index === 0 ? Math.max(angle.lead,Math.min(2.84,replay.flight+.24)) : angle.lead;
+    replay.angle = index;
+    replay.cutStart = Math.max(clip[0].time,replay.goalTime-lead);
+    replay.cutEnd = Math.min(clip.at(-1).time,replay.goalTime+angle.tail);
+    replay.cursor = replay.previousCursor = replay.cutStart;
+    const sample = sampleReplay(replay,1);
+    replay.establish = { x: sample.ball.x, y: sample.ball.y };
+    replayUI.angles.forEach((button,i) => button.setAttribute("aria-pressed",String(i===index)));
+    refreshReplayHUD(replay,Boolean(getPitchRenderer()));
+    if (!reducedMotion) {
+      shutterAnimation?.cancel();
+      shutterAnimation = replayUI.shutter.animate([{opacity:.56},{opacity:0}], {
+        duration: 195, easing: "ease-out"
+      });
+    }
+    dirty = true;
+  }
+
+  function tickReplay(dt) {
+    const replay = match.replay;
+    replay.previousCursor = replay.cursor;
+    replay.cursor = Math.min(replay.cutEnd,replay.cursor + dt*replayPace(replay));
+    if (replay.cursor >= replay.cutEnd) {
+      const next = replay.angle + 1;
+      if (next < REPLAY_CAMERAS.length) selectReplayCamera(next);
+      else resumeAfterGoal();
+    }
+    return true;
+  }
+
+  function mixAngle(a,b,t) {
+    return a + Math.atan2(Math.sin(b-a),Math.cos(b-a)) * t;
+  }
+
+  function sampleReplay(replay, alpha) {
+    const time = mix(replay.previousCursor,replay.cursor,alpha);
+    const frames = replay.frames;
+    let low = 0;
+    let high = frames.length - 1;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if (frames[middle].time <= time) low = middle;
+      else high = middle;
+    }
+    const a = frames[low], b = frames[high];
+    const blend = clamp((time-a.time)/(b.time-a.time),0,1);
+    for (let index = 0; index < a.motions.length; index++) {
+      const actor = match.players[index] || match.ref;
+      const pose = replay.poses[index] ||= { actor };
+      const offset = index * REPLAY_FIELDS.length;
+      for (let field = 0; field < REPLAY_FIELDS.length; field++) {
+        const from = a.data[offset+field], to = b.data[offset+field];
+        pose[REPLAY_FIELDS[field]] = field === 2 ? mixAngle(from,to,blend) : mix(from,to,blend);
+      }
+      pose.time = time;
+      const oldMotion = a.motions[index], newMotion = b.motions[index];
+      pose.motion = (newMotion && newMotion.at <= time) || blend >= 1 ? newMotion : oldMotion;
+    }
+    const ball = replay.ball;
+    for (const field of ["x","y","z","vx","vy","vz","spin"]) ball[field] = mix(a.ball[field],b.ball[field],blend);
+    ball.kind = blend < .5 ? a.ball.kind : b.ball.kind;
+    return { time, ball, athletes: replay.poses };
+  }
+
+  function replayCamera(replay, sample) {
+    const { ball, athletes, time } = sample;
+    const dir = replay.end;
+    const edge = dir > 0 ? FIELD : 0;
+    const scorer = athletes[replay.scorerIndex] || ball;
+    const focusBall = reducedMotion ? replay.establish : ball;
+    const progress = reducedMotion ? 0 : ease(replay.cutStart,replay.cutEnd,time);
+    const actionX = mix(focusBall.x,scorer.x,reducedMotion ? 0 : .20);
+    const actionY = mix(focusBall.y,scorer.y,reducedMotion ? 0 : .19);
+    let eye, look, fov;
+    if (replay.angle === 0) {
+      const centerX = mix(actionX,edge-dir*10,.32);
+      const centerY = mix(actionY,replay.contactY,.32);
+      eye = [centerX-dir*(21-progress*5),centerY+41-progress*4,25-progress*2.8];
+      look = [centerX,centerY,1.42];
+      fov = 43;
+    } else if (replay.angle === 1) {
+      const centerX = mix(actionX,edge-dir*4,.41);
+      const fromFarSide = dir > 0;
+      eye = [edge-dir*(23-progress*5),fromFarSide ? -2.65 : DEPTH+2.65,5.45+progress*.72];
+      look = [centerX,mix(actionY,replay.contactY,.47),1.06];
+      fov = 40;
+    } else {
+      const side = replay.contactY < MID_Y ? 1 : -1;
+      eye = [edge+dir*(6.15-progress*.78),MID_Y+side*(6.45-progress*1.1),3.15-progress*.25];
+      look = [edge-dir*10.1,MID_Y+side*.71,.97];
+      fov = 63;
+    }
+    return { eye, time: reducedMotion ? 0 : time, matrix: viewMatrix(eye,look,fov,WIDTH/HEIGHT,.28,392) };
+  }
+
+  function replayCrop(replay, sample) {
+    const ball = sample.ball;
+    const dir = replay.end;
+    const ballFocus = reducedMotion ? replay.establish : ball;
+    const edge = dir > 0 ? FIELD : 0;
+    const zoom = [1.44,1.83,2.08][replay.angle];
+    const goalFocus = replay.angle === 2 ? .79 : .31;
+    const point = project(mix(ballFocus.x,edge-dir*5,goalFocus),mix(ballFocus.y,replay.contactY,goalFocus),.30);
+    const halfW = WIDTH/(2*zoom), halfH = HEIGHT/(2*zoom);
+    return {zoom,x:clamp(point.x,halfW,WIDTH-halfW),y:clamp(point.y,halfH,HEIGHT-halfH)};
+  }
+
   function captureRenderStep() {
     for (const actor of match.players) rememberActor(actor);
     rememberActor(match.ref);
@@ -3292,7 +3640,7 @@
     previous.pace = Math.hypot(actor.vx, actor.vy);
   }
 
-  function sampleActor(actor, alpha, dt, time) {
+  function sampleActor(actor, alpha, dt, time, lastPose) {
     const previous = actor.previous;
     const blend = previous && distance(actor, previous) < 2.4 ? alpha : 1;
     const old = blend < 1 ? previous : actor;
@@ -3300,23 +3648,24 @@
     const y = mix(old.y, actor.y, blend);
     const pace = mix(old.pace ?? Math.hypot(actor.vx, actor.vy), Math.hypot(actor.vx, actor.vy), blend);
     const celebrating = actor === match.scorer && match.phase === "goal" && !reducedMotion;
-    const saving = actor.motion?.kind === "save" && time < actor.motion.at + MOTION_LENGTH.save;
+    const action = actor.motion;
+    const motion = action && time >= action.at && time < action.at + MOTION_LENGTH[action.kind] ? action : null;
+    const saving = motion?.kind === "save";
     const waiting = match.phase === "ready" || match.phase === "countdown";
     const leanToBall = waiting ? clamp((match.ball.y - y) * .021, -.54, .54) + .24 : 0;
     const facingX = saving ? attackDirection(actor.team) : actor.faceX;
     const yaw = celebrating ? -.21 : Math.atan2(saving ? 0 : actor.faceY + leanToBall, facingX) - Math.PI / 2;
     const targetStride = clamp(pace / 8.1, 0, 1);
-    const pose = actor.pose ||= { actor, yaw, stride: targetStride };
-    const turn = yaw - pose.yaw;
-    pose.yaw += Math.atan2(Math.sin(turn), Math.cos(turn)) * (1 - Math.exp(-dt * (actor.motion ? 22 : 15)));
+    const pose = lastPose || { actor, yaw, stride: targetStride };
+    pose.yaw = mixAngle(pose.yaw,yaw,1 - Math.exp(-dt * (motion ? 22 : 15)));
     pose.stride = mix(pose.stride, targetStride, 1 - Math.exp(-dt * 16));
     pose.x = x;
     pose.y = y;
     pose.cycle = mix(old.phase, actor.phase, blend);
     pose.time = time;
-    pose.motion = actor.motion;
+    pose.motion = motion;
     pose.charge = actor === match.selected && input.charge !== null ? clamp(input.chargeTime / .8, 0, 1) : 0;
-    const celebrationTime = 2.45 - match.timer;
+    const celebrationTime = GOAL_BEAT - match.timer;
     pose.celebrate = celebrating ? ease(0, .26, celebrationTime) * ease(.12, .46, match.timer) : 0;
     pose.hop = celebrating ? pose.celebrate * Math.max(0, Math.sin(celebrationTime * 7.5)) * .27 : 0;
     return pose;
@@ -3466,33 +3815,39 @@
 
   function drawScene(alpha = 1, dt = STEP, now = 0, advance = true) {
     const renderTime = match.animationTime - (1 - alpha) * STEP;
-    const ball = sampleBall(alpha);
-    const athletes = match.players.map(player => sampleActor(player, alpha, dt, renderTime));
-    athletes.push(sampleActor(match.ref, alpha, dt, renderTime));
+    const replay = match.phase === "replay" ? match.replay : null;
+    const sample = replay ? sampleReplay(replay,alpha) : null;
+    const ball = sample ? sample.ball : sampleBall(alpha);
+    const athletes = sample ? sample.athletes : [...match.players,match.ref].map(
+      actor => actor.pose = sampleActor(actor,alpha,dt,renderTime,actor.pose)
+    );
     const renderer = getPitchRenderer();
     ctx.clearRect(0, 0, WIDTH, HEIGHT);
     if (renderer) {
-      const view = frameStadium(ball,dt,renderTime,advance);
+      const view = replay ? replayCamera(replay,sample) : frameStadium(ball,dt,renderTime,advance);
       for (const pose of athletes) queueAthlete(renderer,pose);
       queueBall(renderer, ball, ball.spin);
       renderer.draw(view);
       drawShotTrail(ball,view.matrix);
-      for (const pose of athletes) drawPitchMarker(pose,view.matrix);
+      if (!replay) for (const pose of athletes) drawPitchMarker(pose,view.matrix);
     } else {
-      if (advance) moveFallbackCamera(ball,dt);
-      const shiftX = (WIDTH / 2 - camera.x) / WIDTH * 100;
-      const shiftY = (HEIGHT / 2 - camera.y) / HEIGHT * 100;
-      backdrop.style.transform = "scale(" + camera.zoom + ") translate(" + shiftX + "%," + shiftY + "%)";
+      if (advance && !replay) moveFallbackCamera(ball,dt);
+      const crop = replay ? replayCrop(replay,sample) : camera;
+      const shiftX = (WIDTH / 2 - crop.x) / WIDTH * 100;
+      const shiftY = (HEIGHT / 2 - crop.y) / HEIGHT * 100;
+      backdrop.style.transform = "scale(" + crop.zoom + ") translate(" + shiftX + "%," + shiftY + "%)";
       ctx.save();
       ctx.translate(WIDTH / 2,HEIGHT / 2);
-      ctx.scale(camera.zoom,camera.zoom);
-      ctx.translate(-camera.x,-camera.y);
-      athletes.sort((a, b) => a.y - b.y);
-      for (const pose of athletes) drawAthlete(pose, pose.actor === match.ref);
+      ctx.scale(crop.zoom,crop.zoom);
+      ctx.translate(-crop.x,-crop.y);
+      const ordered = replay ? [...athletes] : athletes;
+      ordered.sort((a, b) => a.y - b.y);
+      for (const pose of ordered) drawAthlete(pose,pose.actor===match.ref,!replay);
       drawBall(ball);
       ctx.restore();
     }
-    drawRadar();
+    if (replay) refreshReplayHUD(replay,Boolean(renderer));
+    else drawRadar();
     drawKitPreview(now);
   }
 
@@ -3502,6 +3857,10 @@
   }
 
   function toggleCamera() {
+    if (match.phase === "replay") {
+      selectReplayCamera((match.replay.angle+1)%REPLAY_CAMERAS.length);
+      return;
+    }
     camera.follow = !camera.follow;
     syncCameraControl();
     dirty = true;
@@ -3555,7 +3914,7 @@
     const now = audio.context.currentTime;
     const live = !overlay && !["ready", "full", "half"].includes(match.phase);
     audio.master.gain.setTargetAtTime(soundOn ? .47 : 0, now, .05);
-    audio.ambience.gain.setTargetAtTime(live ? .125 : .026, now, .13);
+    audio.ambience.gain.setTargetAtTime(live ? (match.phase === "replay" ? .071 : .125) : .026, now, .13);
   }
 
   function playEffect(kind) {
@@ -3578,19 +3937,21 @@
       return;
     }
     const cheer = kind === "goal";
+    const replayCue = kind === "replay";
     const source = context.createBufferSource();
     const filter = context.createBiquadFilter();
     const volume = context.createGain();
     source.buffer = noise;
-    filter.type = cheer ? "bandpass" : "lowpass";
-    filter.frequency.value = cheer ? 740 : kind === "shot" ? 215 : 320;
+    filter.type = cheer || replayCue ? "bandpass" : "lowpass";
+    filter.frequency.value = cheer ? 740 : replayCue ? 440 : kind === "shot" ? 215 : 320;
     filter.Q.value = cheer ? .74 : 1.18;
-    volume.gain.setValueAtTime(cheer ? .025 : kind === "shot" ? .68 : .41, at);
+    volume.gain.setValueAtTime(cheer ? .025 : replayCue ? .008 : kind === "shot" ? .68 : .41, at);
     if (cheer) volume.gain.exponentialRampToValueAtTime(1.58, at + .31);
-    const duration = cheer ? 2.38 : .16;
+    if (replayCue) volume.gain.exponentialRampToValueAtTime(.28, at + .083);
+    const duration = cheer ? 2.38 : replayCue ? .32 : .16;
     volume.gain.exponentialRampToValueAtTime(.001, at + duration);
     source.connect(filter).connect(volume).connect(master);
-    source.start(at, cheer ? .21 : random(0, 2.7));
+    source.start(at, cheer || replayCue ? .21 : random(0, 2.7));
     source.stop(at + duration + .01);
   }
 
@@ -3657,10 +4018,21 @@
       return;
     }
     const interactive = event.target instanceof Element && event.target.closest("button, select, input, textarea");
-    if (interactive || overlay) return;
-    if (!event.repeat && code === "KeyC") {
+    if (overlay) return;
+    const replaying = match.phase === "replay";
+    if (!event.repeat && code === "KeyC" && (!interactive || (replaying && replayUI.hud.contains(event.target)))) {
       event.preventDefault();
       toggleCamera();
+      return;
+    }
+    if (interactive) return;
+    if (replaying) {
+      if (code === "Space" || code === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) resumeAfterGoal();
+      } else if (moveKeys.has(code)) {
+        event.preventDefault();
+      }
       return;
     }
     if (!event.repeat && (code === "Enter" || code === "Space") && match.phase === "ready") {
@@ -3775,6 +4147,12 @@
   controls.pause.addEventListener("click", () => showDialog("pause"));
   controls.expand.addEventListener("click", toggleFullscreen);
   controls.camera.addEventListener("click", toggleCamera);
+  replayUI.angles.forEach((button,index) => {
+    button.addEventListener("click",() => selectReplayCamera(index));
+  });
+  replayUI.skip.addEventListener("click",() => {
+    if (match.phase === "replay" && !overlay) resumeAfterGoal();
+  });
   document.addEventListener("fullscreenchange", syncFullscreen);
   $("play-nav").addEventListener("click", () => {
     controls.shell.scrollIntoView({ block: "nearest" });
@@ -3849,7 +4227,7 @@
       dirty = tick(STEP) || dirty;
       accumulator -= STEP;
     }
-    const playing = !overlay && ["countdown", "play", "restart", "goal"].includes(match.phase);
+    const playing = !overlay && ["countdown", "play", "restart", "goal", "replay"].includes(match.phase);
     if (dirty || playing) {
       drawScene(playing ? accumulator / STEP : 1, dt, now / 1000, !overlay);
       if (now - lastHud > 38) {
